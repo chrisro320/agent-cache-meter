@@ -4,7 +4,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
-import type { CompactionEntry, ExtensionAPI, ExtensionContext, ExtensionUI, Model, Tui } from "./host";
+import { nativeRendering, signal } from "@oh-my-pi/pi-tui";
+import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
+import type { CompactionEntry, ExtensionAPI, ExtensionContext, ExtensionUI, Model, Theme } from "./host";
 import { type Env, type HostProfile, modelKey, type Retention, renderMeter, renderPanel, requestedTier, snapshot, Tracker, type WarmingMode } from "./meter";
 import { toAnsi, toTsp, type View } from "./view";
 import { DEFAULTS, loadSettings, METER_SHOW, type MeterSettings, saveSettings, TERN_PUBLISH } from "./settings";
@@ -40,18 +42,35 @@ function compaction(c: CompactionEntry, at: number): NonNullable<Tracker["compac
 	};
 }
 
+/** toTsp's `{k, p, c, key}` tree as pi-tui nodes, which omp 19.1+ hands to a native host (Tern) as they are. */
+interface Tsp {
+	k: string;
+	p?: object;
+	c?: Tsp[];
+	key?: string;
+}
+const toNode = ({ k, p, c, key }: Tsp): unknown => jsx(k, c ? { ...p, children: c.map(toNode) } : { ...p }, key);
+
 export default function cacheMeter(pi: ExtensionAPI): void {
 	const tracker = new Tracker();
 	let settings = loadSettings(SETTINGS_FILE);
 	let model: Model | undefined;
 	let agentRunning = false;
 	let ui: ExtensionUI | undefined;
-	let tui: Tui | undefined;
+	// Bumped on every refresh; the widgets read it, so their nodes are rebuilt and the countdown moves.
+	const tick = signal(0);
 	let meterShown = false;
 	let panelOpen = false;
 	let published = "";
 	let timer: unknown;
 	let cwd = process.cwd();
+
+	// omp 19.1+ widget: Tern draws the native nodes; a terminal paints toAnsi's lines, since its table painter
+	// takes text cells only, not toTsp's meter cells.
+	const widget = (view: () => View, role: string) => (_host: unknown, theme: Theme) => () => {
+		tick();
+		return nativeRendering() ? toNode(toTsp(view(), role) as Tsp) : jsx("canvas", { paint: (width: number) => toAnsi(view(), theme, width) });
+	};
 
 	const env = (): Env => {
 		const retention = lookup("providers.cacheRetention")?.get(pi.pi.settings);
@@ -76,7 +95,8 @@ export default function cacheMeter(pi: ExtensionAPI): void {
 		for (const e of ctx.sessionManager.getBranch()) {
 			const at = Date.parse(e.timestamp);
 			if (e.type === "message" && e.message.role === "assistant" && e.message.usage) tracker.record("turn", e.message.usage, at, model, modelKey(e.message.provider, e.message.model));
-			else if (e.type === "model_usage" && e.purpose.startsWith("cache-warm")) tracker.record("warm", e.usage, at, model, modelKey(e.provider, e.model));
+			else if (e.type === "model_usage" && e.purpose.startsWith("cache-warm") && (e.usage.cacheRead > 0 || e.usage.cacheWrite > 0))
+				tracker.record("warm", e.usage, at, model, modelKey(e.provider, e.model));
 			else if (e.type === "compaction") tracker.compacted = compaction(e, at);
 		}
 		published = "";
@@ -102,23 +122,11 @@ export default function cacheMeter(pi: ExtensionAPI): void {
 		const show = settings.meter.show;
 		const want = s !== undefined && show !== "off" && !(show === "near-expiry" && (s.stage === "warm" || s.stage === "compacted"));
 		if (want && !meterShown) {
-			// The view is rebuilt on every paint so the countdown moves; describe() feeds native hosts (Tern).
 			const view = (): View => {
 				const now = snapshot(tracker, env());
 				return now ? renderMeter(now, env()) : { tone: "muted", blocks: [] };
 			};
-			ui.setWidget(
-				"cache-meter",
-				(t, theme) => {
-					tui = t;
-					return {
-						render: width => toAnsi(view(), theme, width),
-						describe: () => toTsp(view(), "omp.widget.cache-meter"),
-						invalidate() {},
-					};
-				},
-				{ placement: "aboveEditor" },
-			);
+			ui.setWidget("cache-meter", widget(view, "omp.widget.cache-meter"), { placement: "aboveEditor" });
 		} else if (!want && meterShown) {
 			ui.setWidget("cache-meter", undefined);
 		}
@@ -127,25 +135,12 @@ export default function cacheMeter(pi: ExtensionAPI): void {
 
 	const showPanel = (): void => {
 		const view = () => renderPanel(tracker, snapshot(tracker, env()), env());
-		ui?.setWidget(
-			"cache-panel",
-			panelOpen
-				? (t, theme) => {
-						tui = t;
-						return {
-							render: width => toAnsi(view(), theme, width),
-							describe: () => toTsp(view(), "omp.widget.cache-panel"),
-							invalidate() {},
-						};
-					}
-				: undefined,
-			{ placement: "aboveEditor" },
-		);
+		ui?.setWidget("cache-panel", panelOpen ? widget(view, "omp.widget.cache-panel") : undefined, { placement: "aboveEditor" });
 	};
 
 	const refresh = (): void => {
 		syncMeter();
-		tui?.requestRender();
+		tick.set(tick.peek() + 1);
 		publish();
 	};
 
@@ -188,6 +183,21 @@ export default function cacheMeter(pi: ExtensionAPI): void {
 	pi.on("cache_warming_end", e => {
 		if (e.usage) tracker.record("warm", e.usage, Date.now(), model, modelKey(e.provider, e.model));
 		if (e.warmingStopReason) tracker.stopped = { at: Date.now(), reason: e.warmingStopReason };
+		refresh();
+	});
+	pi.on("cache_warming_result", (e, ctx) => {
+		const now = Date.now();
+		model = ctx.model ?? model;
+		if (e.usage && (e.outcome === "hit" || e.usage.cacheWrite > 0)) {
+			const c = model?.cost;
+			const total = c
+				? (e.usage.input * c.input + e.usage.output * c.output + e.usage.cacheRead * c.cacheRead + e.usage.cacheWrite * c.cacheWrite) / 1e6
+				: 0;
+			tracker.record("warm", { ...e.usage, cost: { total } }, now, model, modelKey(model?.provider, model?.id));
+		}
+		if (e.stopReason || e.outcome !== "hit") {
+			tracker.stopped = { at: now, reason: e.stopReason ?? (e.outcome === "miss" ? "refresh missed the cache" : "refresh failed") };
+		}
 		refresh();
 	});
 

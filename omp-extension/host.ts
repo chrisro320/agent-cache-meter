@@ -25,18 +25,8 @@ export interface Theme {
 	fg(token: "success" | "warning" | "error" | "accent" | "muted" | "borderMuted" | "text", text: string): string;
 }
 
-export interface Component {
-	render(width: number): string[];
-	/** The node native hosts (Tern) draw instead of `render`'s terminal lines. */
-	describe?(capabilities: unknown): unknown;
-	invalidate(): void;
-}
-
-export interface Tui {
-	requestRender(): void;
-}
-
-export type WidgetContent = string[] | ((tui: Tui, theme: Theme) => Component);
+/** Lines, or a factory of pi-tui nodes (or an accessor returning them); omp 19.1+ draws nodes natively in Tern. */
+export type WidgetContent = string[] | ((host: unknown, theme: Theme) => unknown);
 
 export interface ExtensionUI {
 	setWidget(key: string, content: WidgetContent | undefined, options?: { placement?: "aboveEditor" | "belowEditor" }): void;
@@ -92,6 +82,12 @@ export interface CacheWarmingEndEvent {
 	warmingStopReason?: string;
 }
 
+export interface CacheWarmingResultEvent {
+	outcome: "hit" | "miss" | "error";
+	usage?: { input: number; output: number; cacheRead: number; cacheWrite: number };
+	stopReason?: string;
+}
+
 export interface CommandDef {
 	description: string;
 	getArgumentCompletions?(prefix: string): { label: string; value: string; description?: string }[] | null;
@@ -108,6 +104,7 @@ export interface ExtensionAPI {
 	on(event: "before_provider_request", handler: Handler<{ payload: unknown }>): void;
 	on(event: "cache_warming_decision", handler: Handler<CacheWarmingDecisionEvent>): void;
 	on(event: "cache_warming_end", handler: Handler<CacheWarmingEndEvent>): void;
+	on(event: "cache_warming_result", handler: Handler<CacheWarmingResultEvent>): void;
 	on(event: "session_compact", handler: Handler<{ compactionEntry: CompactionEntry }>): void;
 	registerCommand(name: string, def: CommandDef): void;
 }
