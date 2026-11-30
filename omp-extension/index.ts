@@ -6,11 +6,12 @@ import * as path from "node:path";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { nativeRendering, signal } from "@oh-my-pi/pi-tui";
 import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
-import type { CompactionEntry, ExtensionAPI, ExtensionContext, ExtensionUI, Model, Theme } from "./host";
-import { type Env, type HostProfile, modelKey, type Retention, renderMeter, renderPanel, requestedTier, snapshot, Tracker, type WarmingMode } from "./meter";
+import type { CompactionEntry, ExtensionAPI, ExtensionContext, ExtensionUI, Model, SessionEntry, Theme } from "./host";
+import { type Env, type HostProfile, modelKey, type Retention, renderMeter, renderNoUsage, renderPanel, requestedTier, snapshot, Tracker, type WarmingMode } from "./meter";
 import { toAnsi, toTsp, type View } from "./view";
 import { DEFAULTS, loadSettings, METER_SHOW, type MeterSettings, saveSettings, TERN_PUBLISH } from "./settings";
 import { PANE_FILE, paneState, TERN_PANE, writePaneState } from "./tern";
+import { findTranscript, TranscriptReader } from "./subagent";
 
 const SETTINGS_FILE = path.join(process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".omp", "agent"), "cache-meter.json");
 
@@ -42,6 +43,32 @@ function compaction(c: CompactionEntry, at: number): NonNullable<Tracker["compac
 	};
 }
 
+/** Records a session's requests and compactions; `modelOf` names the model each request is priced by. */
+function replay(t: Tracker, entries: Iterable<SessionEntry>, modelOf: (provider: string | undefined, id: string | undefined) => Model | undefined): void {
+	for (const e of entries) {
+		const at = Date.parse(e.timestamp);
+		if (e.type === "message" && e.message.role === "assistant" && e.message.usage)
+			t.record("turn", e.message.usage, at, modelOf(e.message.provider, e.message.model), modelKey(e.message.provider, e.message.model));
+		else if (e.type === "model_usage" && e.purpose.startsWith("cache-warm") && (e.usage.cacheRead > 0 || e.usage.cacheWrite > 0))
+			t.record("warm", e.usage, at, modelOf(e.provider, e.model), modelKey(e.provider, e.model));
+		else if (e.type === "compaction") t.compacted = compaction(e, at);
+	}
+}
+
+/** The subagent the TUI shows instead of this session, metered from its transcript as omp appends to it. */
+interface Focus {
+	name: string;
+	sessionId: string;
+	dir: string | null;
+	reader: TranscriptReader | undefined;
+	tracker: Tracker;
+	/** The model that served its latest request, from omp's catalog; undefined when the catalog lacks it. */
+	model: Model | undefined;
+	models: ExtensionContext["modelRegistry"];
+	/** Mid-run: its latest message is a tool call or what it was sent, not a finished reply. */
+	running: boolean;
+}
+
 /** toTsp's `{k, p, c, key}` tree as pi-tui nodes, which omp 19.1+ hands to a native host (Tern) as they are. */
 interface Tsp {
 	k: string;
@@ -64,6 +91,9 @@ export default function cacheMeter(pi: ExtensionAPI): void {
 	let published = "";
 	let timer: unknown;
 	let cwd = process.cwd();
+	// Set while the TUI shows a subagent (Agent Hub, HUD): its own instance of this extension has no UI, so this one
+	// draws its meter. Tern's state file and /cache keep describing this session.
+	let focus: Focus | undefined;
 
 	// omp 19.1+ widget: Tern draws the native nodes; a terminal paints toAnsi's lines, since its table painter
 	// takes text cells only, not toTsp's meter cells.
@@ -87,18 +117,40 @@ export default function cacheMeter(pi: ExtensionAPI): void {
 		};
 	};
 
+	// What the meter shows: the focused subagent, else this session. omp caps a subagent's warming at streaming, so
+	// nothing refreshes an idle subagent's cache.
+	const shown = (): { t: Tracker; e: Env } => {
+		const e = env();
+		if (!focus) return { t: tracker, e };
+		return { t: focus.tracker, e: { ...e, model: focus.model, warmingMode: e.warmingMode === "off" ? "off" : "streaming", agentRunning: focus.running, agent: focus.name } };
+	};
+
+	// Reads what the focused subagent appended since the last tick, once omp has written its transcript.
+	const pull = (f: Focus): void => {
+		if (!f.reader && f.dir) {
+			const file = findTranscript(f.dir, f.name, f.sessionId, false);
+			if (file) f.reader = new TranscriptReader(file);
+		}
+		if (!f.reader) return;
+		const { entries, restarted } = f.reader.read();
+		if (restarted) {
+			f.tracker.reset();
+			f.running = false;
+		}
+		replay(f.tracker, entries, (provider, id) => {
+			// Another model's prices and lifetime never stand in: an unknown model leaves the request unpriced.
+			f.model = provider && id ? f.models.find(provider, id) : undefined;
+			return f.model;
+		});
+		for (const e of entries) if (e.type === "message") f.running = e.message.role !== "assistant" || e.message.stopReason === "toolUse";
+	};
+
 	// Seeds history from the session so a resumed session shows its real countdown.
 	const rebuild = (ctx: ExtensionContext): void => {
 		tracker.reset();
 		model = ctx.model;
 		cwd = ctx.cwd;
-		for (const e of ctx.sessionManager.getBranch()) {
-			const at = Date.parse(e.timestamp);
-			if (e.type === "message" && e.message.role === "assistant" && e.message.usage) tracker.record("turn", e.message.usage, at, model, modelKey(e.message.provider, e.message.model));
-			else if (e.type === "model_usage" && e.purpose.startsWith("cache-warm") && (e.usage.cacheRead > 0 || e.usage.cacheWrite > 0))
-				tracker.record("warm", e.usage, at, model, modelKey(e.provider, e.model));
-			else if (e.type === "compaction") tracker.compacted = compaction(e, at);
-		}
+		replay(tracker, ctx.sessionManager.getBranch(), () => model);
 		published = "";
 	};
 
@@ -118,13 +170,16 @@ export default function cacheMeter(pi: ExtensionAPI): void {
 	// The meter widget exists only while it has something to show, so a hidden meter leaves no blank row.
 	const syncMeter = (): void => {
 		if (!ui) return;
-		const s = snapshot(tracker, env());
+		const { t, e } = shown();
+		const s = snapshot(t, e);
 		const show = settings.meter.show;
-		const want = s !== undefined && show !== "off" && !(show === "near-expiry" && (s.stage === "warm" || s.stage === "compacted"));
+		// A focused subagent without requests yet still gets its row, so the main session's numbers never stand in.
+		const want = (s !== undefined || focus !== undefined) && show !== "off" && !(show === "near-expiry" && (s === undefined || s.stage === "warm" || s.stage === "compacted"));
 		if (want && !meterShown) {
 			const view = (): View => {
-				const now = snapshot(tracker, env());
-				return now ? renderMeter(now, env()) : { tone: "muted", blocks: [] };
+				const { t, e } = shown();
+				const now = snapshot(t, e);
+				return now ? renderMeter(now, e) : e.agent ? renderNoUsage(e.agent) : { tone: "muted", blocks: [] };
 			};
 			ui.setWidget("cache-meter", widget(view, "omp.widget.cache-meter"), { placement: "aboveEditor" });
 		} else if (!want && meterShown) {
@@ -139,6 +194,7 @@ export default function cacheMeter(pi: ExtensionAPI): void {
 	};
 
 	const refresh = (): void => {
+		if (focus) pull(focus);
 		syncMeter();
 		tick.set(tick.peek() + 1);
 		publish();
@@ -211,6 +267,18 @@ export default function cacheMeter(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", () => {
 		if (PANE_FILE && ui) fs.rmSync(PANE_FILE, { force: true });
+	});
+
+	// omp tells only the main session which agent the TUI shows; undefined is the main session again.
+	pi.on("agent_view_changed", (e, ctx) => {
+		if (!ui) return;
+		focus = undefined;
+		if (e.agentId) {
+			const dir = ctx.sessionManager.getArtifactsDir();
+			const file = dir ? findTranscript(dir, e.agentId, e.sessionId) : undefined;
+			focus = { name: e.agentId, sessionId: e.sessionId, dir, reader: file ? new TranscriptReader(file) : undefined, tracker: new Tracker(), model: undefined, models: ctx.modelRegistry, running: false };
+		}
+		refresh();
 	});
 
 	const editSettings = async (ctx: ExtensionContext): Promise<void> => {

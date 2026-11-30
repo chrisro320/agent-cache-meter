@@ -47,7 +47,7 @@ export interface CompactionEntry {
 }
 
 export type SessionEntry =
-	| { type: "message"; timestamp: string; message: { role: string; provider?: string; model?: string; usage?: Usage } }
+	| { type: "message"; timestamp: string; message: { role: string; provider?: string; model?: string; usage?: Usage; stopReason?: string } }
 	| { type: "model_usage"; timestamp: string; purpose: string; provider: string; model: string; usage: Usage }
 	| CompactionEntry
 	| { type: "custom" | "custom_message" | "branch_summary" | "model_change"; timestamp: string };
@@ -58,13 +58,21 @@ export interface ExtensionContext {
 	cwd: string;
 	readonly model: Model | undefined;
 	isIdle(): boolean;
-	sessionManager: { getBranch(): SessionEntry[] };
+	sessionManager: { getBranch(): SessionEntry[]; getArtifactsDir(): string | null };
+	/** omp's model catalog: prices and cache lifetimes of the model that served a subagent's request. */
+	modelRegistry: { find(provider: string, modelId: string): Model | undefined };
 	setInterval(fn: () => void, ms: number): unknown;
 	clearTimer(timer: unknown): void;
 }
 
 export interface MessageEndEvent {
 	message: { role: string; provider?: string; model?: string; usage?: Usage };
+}
+
+/** omp 19.3+: the TUI now shows subagent `agentId` (undefined: the main session again); main session only. */
+export interface AgentViewChangedEvent {
+	agentId: string | undefined;
+	sessionId: string;
 }
 
 export interface CacheWarmingDecisionEvent {
@@ -106,5 +114,6 @@ export interface ExtensionAPI {
 	on(event: "cache_warming_end", handler: Handler<CacheWarmingEndEvent>): void;
 	on(event: "cache_warming_result", handler: Handler<CacheWarmingResultEvent>): void;
 	on(event: "session_compact", handler: Handler<{ compactionEntry: CompactionEntry }>): void;
+	on(event: "agent_view_changed", handler: Handler<AgentViewChangedEvent>): void;
 	registerCommand(name: string, def: CommandDef): void;
 }

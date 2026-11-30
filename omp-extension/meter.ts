@@ -160,6 +160,8 @@ export interface Env {
 	warmingMode: WarmingMode;
 	agentRunning: boolean;
 	host: HostProfile;
+	/** The subagent the meter shows instead of the session itself; undefined for the session. */
+	agent?: string;
 }
 
 /** What /compact would cost on a cold cache against continuing, and how fast it pays back. */
@@ -372,6 +374,7 @@ export function stageTone(stage: Stage): Tone {
 
 const STAGE_BADGE: Record<Stage, string> = { warm: "warm", expiring: "expires soon", cold: "cold", compacted: "reset by /compact" };
 const muted = (text: string): Span[] => [{ text, tone: "muted" }];
+const subject = (agent: string | undefined): Span[] => (agent ? muted(` subagent ${agent}`) : []);
 const usd = (n: number): string => `$${n.toFixed(2)}`;
 
 /** A request's read / write / uncached split as a stacked bar: green, accent, amber. */
@@ -407,12 +410,12 @@ function compactAdvice(p: CompactPlan): Span[] {
  * rebuild cost near expiry) is on the left; the last request's hit bar and rate, the session's average hit rate and
  * the time (or the sizes) sit at the right end. Empty when settings hide it now.
  */
-export function renderMeter(s: Snapshot, env: Pick<Env, "settings" | "host">): View {
+export function renderMeter(s: Snapshot, env: Pick<Env, "settings" | "host" | "agent">): View {
 	const tone = stageTone(s.stage);
 	const show = env.settings.meter.show;
 	if (show === "off" || (show === "near-expiry" && (s.stage === "warm" || s.stage === "compacted"))) return { tone, blocks: [] };
 	if (s.cachingOff) return { tone: "muted", blocks: [{ kind: "bar", left: [muted("⛁ caching off")], right: [muted(env.host.cachingOffHint)] }] };
-	const title: Item[] = [[{ text: "⛁ cache", tone: "strong" }], { badge: STAGE_BADGE[s.stage], tone }];
+	const title: Item[] = [[{ text: "⛁ cache", tone: "strong" }, ...subject(env.agent)], { badge: STAGE_BADGE[s.stage], tone }];
 	const note = env.host.priceNote ? muted(` · ${env.host.priceNote}`) : [];
 	const rebuild: Span[] = s.priced
 		? [...muted(`rebuild cost ${tokens(s.prefixTokens)} ≈ `), { text: usd(s.rewriteCost), tone: s.stage === "cold" ? "error" : "warning" }]
@@ -442,14 +445,11 @@ export function renderMeter(s: Snapshot, env: Pick<Env, "settings" | "host">): V
 		const recommendCompact: Span[] = [{ text: "/compact", tone: "accent" }, { text: " recommended", tone: "success" }, ...muted(" · smaller prefix, cheaper turns")];
 		const advice = s.plan ? compactAdvice(s.plan) : s.coldAdvice === "compact" ? recommendCompact : muted(`continue, /compact or ${env.host.freshCommand}`);
 		const hint = [env.host.priceNote, env.host.detailsHint].filter(Boolean).join(" · ");
-		return {
-			tone,
-			blocks: [
-				// The expiry stays at the right end; the rebuild text is cut first in a narrow terminal.
-				{ kind: "bar", left: [...title, rebuild], right: [muted(ago)], keepRight: true },
-				{ kind: "bar", left: [advice], right: hint ? [muted(hint)] : [] },
-			],
-		};
+		// The expiry stays at the right end; the rebuild text is cut first in a narrow terminal.
+		const first: Block = { kind: "bar", left: [...title, rebuild], right: [muted(ago)], keepRight: true };
+		// A subagent's view runs none of these commands: they run in the main session.
+		if (env.agent) return { tone, blocks: [first] };
+		return { tone, blocks: [first, { kind: "bar", left: [advice], right: hint ? [muted(hint)] : [] }] };
 	}
 
 	const r = s.last;
@@ -457,6 +457,11 @@ export function renderMeter(s: Snapshot, env: Pick<Env, "settings" | "host">): V
 	const avg: Span[] = s.avgHitPct === undefined ? [] : [...muted(" · avg "), { text: `${s.avgHitPct.toFixed(1)}%`, tone: "success" }];
 	const hit: Span[] = [{ text: `${r.hitPct.toFixed(1)}%`, tone: "success" }, ...avg, ...muted(" | "), { text: clock(s.leftMs / 1000), tone }];
 	return { tone, blocks: [{ kind: "bar", left, right: [muted("hit rate"), splitBar(r), hit], keepRight: true }] };
+}
+
+/** A subagent's meter before its transcript shows a request. */
+export function renderNoUsage(agent: string): View {
+	return { tone: "muted", blocks: [{ kind: "bar", left: [[{ text: "⛁ cache", tone: "strong" }, ...subject(agent)]], right: [muted("no usage yet")] }] };
 }
 
 /** The `/cache` panel: a title bar, the details behind an expiring, cold or compacted meter, session totals, the latest requests. */
